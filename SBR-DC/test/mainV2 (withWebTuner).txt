@@ -1,0 +1,486 @@
+#include <Arduino.h>
+#include <Wire.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <ESPmDNS.h>
+#include <Adafruit_Sensor.h>
+#include <Adafruit_BNO055.h>
+#include <Preferences.h>
+#include "driver/gpio.h"
+
+// ======================= PINS =======================
+#define ENA 2
+#define IN1 4
+#define IN2 16
+#define IN3 17
+#define IN4 5
+#define ENB 19
+#define ENC_L_A 25
+#define ENC_L_B 26
+#define ENC_R_A 32
+#define ENC_R_B 33
+
+// ======================= WIFI =======================
+#define WIFI_SSID "NGUYENSONMPC"      // 2.4 GHz network (a phone hotspot works)
+#define WIFI_PASS "NGUYENSONMPC"
+#define HOSTNAME  "sbr"                 // -> http://sbr.local
+#define AP_SSID   "SBR-Tuner"           // fallback hotspot if the WiFi above fails
+#define AP_PASS   "12345678"            // min 8 chars
+
+// ======================= CONFIG =======================
+#define MOTOR_L_DIR  1
+#define MOTOR_R_DIR  1
+#define ENC_L_DIR    1
+#define ENC_R_DIR    1
+
+// JGA25-370 12V 280RPM: 11 PPR x 4 (quadrature) x 21.3:1 gearbox
+#define COUNTS_PER_REV 937.2f
+
+// IMU mounting (0=X 1=Y 2=Z, sign +1/-1)
+#define UP_AXIS    2
+#define UP_SIGN    1
+#define FWD_AXIS   1
+#define FWD_SIGN   1
+#define RATE_SIGN  1
+
+#define PWM_FREQ   5000
+#define PWM_RES    8
+#define LOOP_US    5000
+#define ALPHA      0.98f
+
+#define ARM_ANGLE  3.0f
+#define ARM_RATE   20.0f
+#define FALL_ANGLE 30.0f
+#define MAX_TARGET 8.0f
+#define INT_LIM    40.0f
+#define BNO_ADDR   0x28
+
+// ======================= TUNABLE (live via WiFi / Serial) =======================
+float Kp = 30.0f, Ki = 0.0f, Kd = 0.7f;
+float Kv = 0.0f, Kx = 0.0f, Kt = 0.0f;
+float trim = 0.0f;
+float deadband = 20.0f;      // min PWM at which the wheels actually turn
+
+// ======================= GLOBALS =======================
+Adafruit_BNO055 bno(55, BNO_ADDR, &Wire);
+Preferences prefs;
+WebServer server(80);
+
+volatile int32_t encL = 0, encR = 0;
+volatile uint8_t prevL = 0, prevR = 0;
+static const DRAM_ATTR int8_t QEM[16] = {0, 1, -1, 0, -1, 0, 0, 1, 1, 0, 0, -1, 0, -1, 1, 0};
+
+volatile bool armed = false;
+volatile bool enabled = true;     // false = STOP pressed in the web page
+uint32_t uprightSince = 0;
+float angle = 0, integ = 0, vel = 0, lastU = 0, lastTarget = 0;
+float gErr = 0, gPos = 0;
+int32_t lastCL = 0, lastCR = 0;
+float gG[3], gW[3], gTilt = 0, gRate = 0;
+bool teleOn = true, diagOn = false;
+uint32_t lastUs = 0, lastTele = 0;
+
+#define LAT_AXIS (3 - UP_AXIS - FWD_AXIS)
+#define ROT_SIGN ((FWD_AXIS == (UP_AXIS + 1) % 3) ? 1 : -1)
+
+// ======================= ENCODERS =======================
+void IRAM_ATTR isrL() {
+  uint8_t cur = (gpio_get_level((gpio_num_t)ENC_L_A) << 1) | gpio_get_level((gpio_num_t)ENC_L_B);
+  encL += QEM[(prevL << 2) | cur];
+  prevL = cur;
+}
+void IRAM_ATTR isrR() {
+  uint8_t cur = (gpio_get_level((gpio_num_t)ENC_R_A) << 1) | gpio_get_level((gpio_num_t)ENC_R_B);
+  encR += QEM[(prevR << 2) | cur];
+  prevR = cur;
+}
+
+// ======================= MOTORS =======================
+void pwmInit() {
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcAttach(ENA, PWM_FREQ, PWM_RES);
+  ledcAttach(ENB, PWM_FREQ, PWM_RES);
+#else
+  ledcSetup(0, PWM_FREQ, PWM_RES);
+  ledcSetup(1, PWM_FREQ, PWM_RES);
+  ledcAttachPin(ENA, 0);
+  ledcAttachPin(ENB, 1);
+#endif
+}
+void pwmWrite(int motor, int duty) {
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcWrite(motor == 0 ? ENA : ENB, duty);
+#else
+  ledcWrite(motor, duty);
+#endif
+}
+void driveL(int pwm) {
+  pwm *= MOTOR_L_DIR;
+  digitalWrite(IN1, pwm > 0);
+  digitalWrite(IN2, pwm < 0);
+  pwmWrite(0, abs(pwm));
+}
+void driveR(int pwm) {
+  pwm *= MOTOR_R_DIR;
+  digitalWrite(IN3, pwm > 0);
+  digitalWrite(IN4, pwm < 0);
+  pwmWrite(1, abs(pwm));
+}
+int compensate(float u) {
+  u = constrain(u, -255.0f, 255.0f);
+  if (fabsf(u) < 1.0f) return 0;
+  float m = deadband + (255.0f - deadband) * fabsf(u) / 255.0f;
+  return (u > 0) ? (int)m : -(int)m;
+}
+void stopAll() { driveL(0); driveR(0); }
+
+// ======================= IMU =======================
+bool readIMU(float &tilt, float &rate) {
+  Wire.beginTransmission(BNO_ADDR);
+  Wire.write(0x14);
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom((uint8_t)BNO_ADDR, (uint8_t)32) != 32) return false;
+  uint8_t b[32];
+  for (int i = 0; i < 32; i++) b[i] = Wire.read();
+  for (int i = 0; i < 3; i++) {
+    gW[i] = (int16_t)(b[2 * i] | (b[2 * i + 1] << 8)) / 16.0f;
+    gG[i] = (int16_t)(b[26 + 2 * i] | (b[27 + 2 * i] << 8)) / 100.0f;
+  }
+  tilt = atan2f(-FWD_SIGN * gG[FWD_AXIS], UP_SIGN * gG[UP_AXIS]) * RAD_TO_DEG;
+  rate = RATE_SIGN * UP_SIGN * FWD_SIGN * ROT_SIGN * gW[LAT_AXIS];
+  gTilt = tilt; gRate = rate;
+  return true;
+}
+
+// ======================= STATE =======================
+void armRobot() {
+  integ = 0; vel = 0;
+  encL = 0; encR = 0; lastCL = 0; lastCR = 0;
+  armed = true;
+  Serial.println(">> ARMED");
+}
+void disarmRobot() {
+  if (armed) Serial.println(">> DISARMED");
+  armed = false; uprightSince = 0;
+  stopAll();
+}
+
+// ======================= SETTINGS =======================
+// Flash writes stall the CPU for a moment, so saving is refused while balancing.
+bool saveGains() {
+  if (armed) return false;
+  prefs.begin("balance", false);
+  prefs.putFloat("kp", Kp); prefs.putFloat("ki", Ki); prefs.putFloat("kd", Kd);
+  prefs.putFloat("kv", Kv); prefs.putFloat("kx", Kx); prefs.putFloat("kt", Kt);
+  prefs.putFloat("trim", trim); prefs.putFloat("db", deadband);
+  prefs.end();
+  return true;
+}
+void loadGains() {
+  prefs.begin("balance", false);
+  Kp = prefs.getFloat("kp", Kp); Ki = prefs.getFloat("ki", Ki); Kd = prefs.getFloat("kd", Kd);
+  Kv = prefs.getFloat("kv", Kv); Kx = prefs.getFloat("kx", Kx); Kt = prefs.getFloat("kt", Kt);
+  trim = prefs.getFloat("trim", trim); deadband = prefs.getFloat("db", deadband);
+  prefs.end();
+}
+void printGains() {
+  Serial.printf("kp=%.2f ki=%.2f kd=%.2f kv=%.2f kx=%.2f kt=%.2f trim=%.2f db=%.0f\n",
+                Kp, Ki, Kd, Kv, Kx, Kt, trim, deadband);
+}
+bool setParam(const char *k, float v) {
+  if (!strcmp(k, "kp")) Kp = v;
+  else if (!strcmp(k, "ki")) Ki = v;
+  else if (!strcmp(k, "kd")) Kd = v;
+  else if (!strcmp(k, "kv")) Kv = v;
+  else if (!strcmp(k, "kx")) Kx = v;
+  else if (!strcmp(k, "kt")) Kt = v;
+  else if (!strcmp(k, "trim")) trim = v;
+  else if (!strcmp(k, "db")) deadband = constrain(v, 0.0f, 150.0f);
+  else return false;
+  return true;
+}
+
+// Lift the robot off the ground first!
+void wheelCheck() {
+  disarmRobot();
+  int32_t l0 = ENC_L_DIR * encL, r0 = ENC_R_DIR * encR;
+  driveL(90); delay(800); driveL(0); delay(200);
+  int32_t l1 = ENC_L_DIR * encL;
+  driveR(90); delay(800); driveR(0); delay(200);
+  int32_t r1 = ENC_R_DIR * encR;
+  Serial.printf("CHECK: left %ld counts, right %ld counts (both should be clearly POSITIVE, wheels turning toward the FRONT)\n",
+                (long)(l1 - l0), (long)(r1 - r0));
+}
+
+void parseCmd(char *s) {
+  char name[8]; float v = 0;
+  int k = sscanf(s, "%7s %f", name, &v);
+  if (k < 1) return;
+  if (k == 2) { setParam(name, v); printGains(); return; }
+  if (!strcmp(name, "zero")) { trim = angle; Serial.printf("trim=%.2f\n", trim); }
+  else if (!strcmp(name, "save")) Serial.println(saveGains() ? "saved" : "disarm first");
+  else if (!strcmp(name, "tele")) teleOn = !teleOn;
+  else if (!strcmp(name, "diag")) diagOn = !diagOn;
+  else if (!strcmp(name, "check")) wheelCheck();
+  else if (!strcmp(name, "p")) printGains();
+  else Serial.println("cmds: kp ki kd kv kx kt trim db <val> | zero save tele diag check p");
+}
+void handleSerial() {
+  static char buf[32]; static uint8_t n = 0;
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c == '\n' || c == '\r') {
+      if (n) { buf[n] = 0; parseCmd(buf); n = 0; }
+    } else if (n < sizeof(buf) - 1) buf[n++] = c;
+  }
+}
+
+// ======================= WEB TUNER =======================
+const char PAGE[] PROGMEM = R"rawliteral(
+<!DOCTYPE html><html><head><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1">
+<title>SBR Tuner</title>
+<style>
+body{font-family:sans-serif;background:#111;color:#eee;margin:0;padding:10px;max-width:480px}
+.r{display:flex;align-items:center;gap:6px;margin:6px 0}
+.r label{width:70px}.r input[type=range]{flex:1}.r input[type=number]{width:72px}
+button{padding:10px 12px;margin:4px 2px;font-size:15px;border:0;border-radius:6px}
+#st{font-family:monospace;margin:6px 0;font-size:13px}
+canvas{background:#1c1c1c;width:100%;border-radius:6px}
+small{color:#999}
+</style></head><body>
+<h3>SBR Tuner</h3>
+<div id=st>connecting...</div>
+<canvas id=c width=360 height=140></canvas>
+<small>blue: angle (+-15 deg) / orange: motor output (+-255)</small>
+<div id=ctl></div>
+<div>
+<button onclick="cmd('zero')">Zero trim</button>
+<button onclick="cmd('save')">Save</button>
+<button onclick="cmd('go')" style="background:#2a7">ENABLE</button>
+<button onclick="cmd('stop')" style="background:#d33;color:#fff">STOP</button>
+</div>
+<div id=msg></div>
+<script>
+const $=id=>document.getElementById(id);
+const P=[['kp','Kp',0,80,0.5],['ki','Ki',0,10,0.05],['kd','Kd',0,5,0.05],
+['kv','Kv',0,10,0.1],['kx','Kx',0,3,0.05],['kt','Kt',0,100,1],
+['trim','Trim',-10,10,0.05],['db','Deadband',0,120,1]];
+let first=true,H=[],U=[];const last={};
+function send(k,v,force){const n=Date.now();
+ if(force||!(last[k]>n-80)){last[k]=n;fetch('/set?k='+k+'&v='+v).catch(()=>{});}}
+P.forEach(([k,n,mn,mx,st])=>{
+ $('ctl').insertAdjacentHTML('beforeend',
+  `<div class=r><label>${n}</label><input id=s_${k} type=range min=${mn} max=${mx} step=${st}><input id=n_${k} type=number step=${st}></div>`);
+ const s=$('s_'+k),nn=$('n_'+k);
+ s.oninput=()=>{nn.value=s.value;send(k,s.value)};
+ s.onchange=()=>send(k,s.value,1);
+ nn.onchange=()=>{s.value=nn.value;send(k,nn.value,1)};
+});
+async function cmd(c){
+ try{const r=await(await fetch('/cmd?c='+c)).text();$('msg').textContent=r;}catch(e){$('msg').textContent='failed';}
+ if(c=='zero')first=true;
+}
+function draw(){const c=$('c'),g=c.getContext('2d'),w=c.width,h=c.height;
+ g.clearRect(0,0,w,h);g.strokeStyle='#666';g.beginPath();g.moveTo(0,h/2);g.lineTo(w,h/2);g.stroke();
+ const line=(a,s,col)=>{g.strokeStyle=col;g.beginPath();
+  a.forEach((v,i)=>{const x=i*w/180,y=h/2-Math.max(-1,Math.min(1,v/s))*h/2;i?g.lineTo(x,y):g.moveTo(x,y)});g.stroke()};
+ line(H,15,'#2a7fff');line(U,255,'#ff8a00');}
+async function poll(){
+ try{
+  const d=await(await fetch('/state')).json();
+  if(first){P.forEach(([k])=>{$('s_'+k).value=d[k];$('n_'+k).value=d[k]});first=false;}
+  $('st').textContent=(d.en?(d.on?'BALANCING':'waiting for upright'):'STOPPED')+
+   '  ang '+d.ang+'  tgt '+d.tgt+'  u '+d.u+'  vel '+d.vel+'  pos '+d.pos;
+  H.push(d.ang);U.push(d.u);if(H.length>180){H.shift();U.shift();}
+  draw();
+ }catch(e){$('st').textContent='disconnected';}
+ setTimeout(poll,100);
+}
+poll();
+</script></body></html>
+)rawliteral";
+
+void handleRoot() { server.send_P(200, "text/html", PAGE); }
+
+void handleState() {
+  char buf[360];
+  snprintf(buf, sizeof(buf),
+           "{\"on\":%d,\"en\":%d,\"ang\":%.2f,\"tgt\":%.2f,\"u\":%.0f,\"vel\":%.2f,\"pos\":%.2f,"
+           "\"kp\":%.3f,\"ki\":%.3f,\"kd\":%.3f,\"kv\":%.3f,\"kx\":%.3f,\"kt\":%.3f,\"trim\":%.2f,\"db\":%.0f}",
+           armed ? 1 : 0, enabled ? 1 : 0, gErr, lastTarget, lastU, vel, gPos,
+           Kp, Ki, Kd, Kv, Kx, Kt, trim, deadband);
+  server.send(200, "application/json", buf);
+}
+
+void handleSet() {
+  String k = server.arg("k");
+  float v = server.arg("v").toFloat();
+  server.send(200, "text/plain", setParam(k.c_str(), v) ? "ok" : "unknown param");
+}
+
+void handleCmd() {
+  String c = server.arg("c");
+  const char *res = "ok";
+  if (c == "zero") { trim = angle; res = "trim set to current angle"; }
+  else if (c == "save") res = saveGains() ? "saved" : "disarm first (press STOP), then Save";
+  else if (c == "stop") { enabled = false; res = "stopped"; }
+  else if (c == "go") { enabled = true; res = "enabled"; }
+  else res = "unknown cmd";
+  server.send(200, "text/plain", res);
+}
+
+// Join your WiFi (station mode); fall back to our own hotspot if that fails
+void startWiFi() {
+  WiFi.setHostname(HOSTNAME);        // must come before mode/begin
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  Serial.print("WiFi: connecting");
+  uint32_t t0 = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 10000) {
+    delay(250);
+    Serial.print(".");
+  }
+  if (WiFi.status() == WL_CONNECTED) {
+    WiFi.setSleep(false);            // lower latency
+    Serial.printf("\nWiFi OK. Open http://%s  (or http://%s.local)\n",
+                  WiFi.localIP().toString().c_str(), HOSTNAME);
+  } else {
+    Serial.println("\nWiFi failed -> starting own hotspot");
+    WiFi.mode(WIFI_AP);
+    WiFi.softAP(AP_SSID, AP_PASS);
+    Serial.printf("Join '%s' (pass %s) and open http://%s\n",
+                  AP_SSID, AP_PASS, WiFi.softAPIP().toString().c_str());
+  }
+  if (MDNS.begin(HOSTNAME)) MDNS.addService("http", "tcp", 80);
+}
+
+// Runs on core 0 so web traffic never delays the balance loop on core 1
+void webTask(void *) {
+  uint32_t lastChk = 0;
+  for (;;) {
+    server.handleClient();
+    if (WiFi.getMode() == WIFI_STA && millis() - lastChk > 5000) {
+      lastChk = millis();
+      if (WiFi.status() != WL_CONNECTED) WiFi.reconnect();
+    }
+    vTaskDelay(2);
+  }
+}
+
+// ======================= SETUP =======================
+void setup() {
+  Serial.begin(115200);
+  delay(500);
+
+  pinMode(IN1, OUTPUT); pinMode(IN2, OUTPUT);
+  pinMode(IN3, OUTPUT); pinMode(IN4, OUTPUT);
+  pwmInit();
+  stopAll();
+
+  pinMode(ENC_L_A, INPUT_PULLUP); pinMode(ENC_L_B, INPUT_PULLUP);
+  pinMode(ENC_R_A, INPUT_PULLUP); pinMode(ENC_R_B, INPUT_PULLUP);
+  prevL = (digitalRead(ENC_L_A) << 1) | digitalRead(ENC_L_B);
+  prevR = (digitalRead(ENC_R_A) << 1) | digitalRead(ENC_R_B);
+  attachInterrupt(digitalPinToInterrupt(ENC_L_A), isrL, CHANGE);
+  attachInterrupt(digitalPinToInterrupt(ENC_L_B), isrL, CHANGE);
+  attachInterrupt(digitalPinToInterrupt(ENC_R_A), isrR, CHANGE);
+  attachInterrupt(digitalPinToInterrupt(ENC_R_B), isrR, CHANGE);
+
+  Wire.begin(21, 22);
+  Wire.setClock(400000);
+  delay(500);
+  if (!bno.begin(OPERATION_MODE_IMUPLUS)) {
+    Serial.println("BNO055 not found");
+    while (1) delay(1000);
+  }
+  delay(1000);
+
+  loadGains();
+  printGains();
+
+  startWiFi();
+  server.on("/", handleRoot);
+  server.on("/state", handleState);
+  server.on("/set", handleSet);
+  server.on("/cmd", handleCmd);
+  server.begin();
+  xTaskCreatePinnedToCore(webTask, "web", 8192, NULL, 1, NULL, 0);
+
+  Serial.println("Keep the robot still for ~2 s (gyro cal), then hold it at the balance point.");
+  lastUs = micros();
+}
+
+// ======================= LOOP (core 1) =======================
+void loop() {
+  handleSerial();
+
+  uint32_t nowUs = micros();
+  if (nowUs - lastUs < LOOP_US) return;
+  float dt = (nowUs - lastUs) * 1e-6f;
+  lastUs = nowUs;
+  if (dt > 0.02f) dt = 0.02f;
+
+  // --- IMU ---
+  float tilt, rate;
+  static bool first = true;
+  if (!readIMU(tilt, rate)) {
+    disarmRobot();
+    return;
+  }
+  if (first) { angle = tilt; first = false; }
+  angle = ALPHA * (angle + rate * dt) + (1.0f - ALPHA) * tilt;
+
+  // --- Encoders ---
+  int32_t cL = ENC_L_DIR * encL;
+  int32_t cR = ENC_R_DIR * encR;
+  float dRev = 0.5f * ((cL - lastCL) + (cR - lastCR)) / COUNTS_PER_REV;
+  lastCL = cL; lastCR = cR;
+  vel += 0.1f * ((dRev / dt) - vel);
+  float pos = 0.5f * (cL + cR) / COUNTS_PER_REV;
+  float diff = (cL - cR) / COUNTS_PER_REV;
+
+  float err = angle - trim;
+  gErr = err; gPos = pos;
+
+  if (!enabled) {
+    disarmRobot();                 // STOP pressed: motors off, no re-arm
+    lastU = 0; lastTarget = 0;
+  } else if (!armed) {
+    stopAll();
+    if (fabsf(err) < ARM_ANGLE && fabsf(rate) < ARM_RATE) {
+      if (!uprightSince) uprightSince = millis();
+      else if (millis() - uprightSince > 800) armRobot();
+    } else uprightSince = 0;
+    lastU = 0; lastTarget = 0;
+  } else if (fabsf(err) > FALL_ANGLE) {
+    disarmRobot();
+  } else {
+    float target = -(Kv * vel + Kx * pos);
+    target = constrain(target, -MAX_TARGET, MAX_TARGET);
+
+    float e = err - target;
+    integ = constrain(integ + e * dt, -INT_LIM, INT_LIM);
+    float u = Kp * e + Ki * integ + Kd * rate;
+
+    float steer = constrain(Kt * diff, -60.0f, 60.0f);
+
+    driveL(compensate(u - steer));
+    driveR(compensate(u + steer));
+    lastU = u; lastTarget = target;
+  }
+
+  // --- Serial telemetry ---
+  uint32_t ms = millis();
+  if (ms - lastTele >= 100) {
+    lastTele = ms;
+    if (diagOn) {
+      Serial.printf("g[%.2f %.2f %.2f] w[%.1f %.1f %.1f] tilt=%.2f rate=%.1f\n",
+                    gG[0], gG[1], gG[2], gW[0], gW[1], gW[2], gTilt, gRate);
+    } else if (teleOn) {
+      Serial.printf("%s ang=%.2f tgt=%.2f u=%.0f vel=%.2f pos=%.2f\n",
+                    armed ? "ON " : "off", err, lastTarget, lastU, vel, pos);
+    }
+  }
+}

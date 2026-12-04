@@ -1,0 +1,327 @@
+#include <Arduino.h>
+#include <Wire.h>
+#include <Adafruit_Sensor.h>
+#include <Adafruit_BNO055.h>
+#include <Preferences.h>
+#include "driver/gpio.h"
+
+#define ENA 2
+#define IN1 4
+#define IN2 16
+#define IN3 17
+#define IN4 5
+#define ENB 19
+#define ENC_L_A 25
+#define ENC_L_B 26
+#define ENC_R_A 32
+#define ENC_R_B 33
+// ======================= CONFIG =======================
+// Motor A = LEFT, motor B = RIGHT. Fix directions with `check` (see notes).
+#define MOTOR_L_DIR  1
+#define MOTOR_R_DIR  1
+#define ENC_L_DIR    1
+#define ENC_R_DIR    1
+
+// JGA25-370 12V 280RPM: 11 PPR x 4 (quadrature) x 34:1 gearbox (verify by turning a wheel 1 rev)
+#define COUNTS_PER_REV 937.2f 
+
+// IMU mounting: which sensor axis points UP / FORWARD when balanced (0=X 1=Y 2=Z, sign +1/-1)
+#define UP_AXIS    2
+#define UP_SIGN    1
+#define FWD_AXIS   1
+#define FWD_SIGN   1
+#define RATE_SIGN  1     // flip if diag shows rate has the opposite sign of tilt change
+
+#define PWM_FREQ   5000
+#define PWM_RES    8
+#define DEADBAND   20      // min PWM at which your wheels actually start to turn
+#define LOOP_US    5000    // 200 Hz
+#define ALPHA      0.98f   // complementary filter (gyro weight)
+
+#define ARM_ANGLE  3.0f    // deg: must be within this of the balance point to arm
+#define ARM_RATE   20.0f   // deg/s
+#define FALL_ANGLE 30.0f   // deg: cut motors beyond this
+#define MAX_TARGET 8.0f    // deg: max lean the outer loop may request
+#define INT_LIM    40.0f
+#define BNO_ADDR   0x28
+
+// ======================= TUNABLE GAINS =======================
+float Kp = 30.0f, Ki = 0.0f, Kd = 0.7f;   // angle loop: PWM per deg, per deg*s, per deg/s
+float Kv = 0.0f;                           // deg of lean per (wheel rev/s)
+float Kx = 0.0f;                           // deg of lean per wheel rev of drift
+float Kt = 0.0f;                           // PWM per rev of L-R wheel difference
+float trim = 0.0f;                         // balance point (deg)
+
+// ======================= GLOBALS =======================
+Adafruit_BNO055 bno(55, BNO_ADDR, &Wire);
+Preferences prefs;
+
+volatile int32_t encL = 0, encR = 0;
+volatile uint8_t prevL = 0, prevR = 0;
+static const DRAM_ATTR int8_t QEM[16] = {0, 1, -1, 0, -1, 0, 0, 1, 1, 0, 0, -1, 0, -1, 1, 0};
+
+bool armed = false;
+uint32_t uprightSince = 0;
+float angle = 0, integ = 0, vel = 0, lastU = 0, lastTarget = 0;
+int32_t lastCL = 0, lastCR = 0;
+float gG[3], gW[3], gTilt = 0, gRate = 0;
+bool teleOn = true, diagOn = false;
+uint32_t lastUs = 0, lastTele = 0;
+
+#define LAT_AXIS (3 - UP_AXIS - FWD_AXIS)
+#define ROT_SIGN ((FWD_AXIS == (UP_AXIS + 1) % 3) ? 1 : -1)
+
+// ======================= ENCODERS =======================
+void IRAM_ATTR isrL() {
+  uint8_t cur = (gpio_get_level((gpio_num_t)ENC_L_A) << 1) | gpio_get_level((gpio_num_t)ENC_L_B);
+  encL += QEM[(prevL << 2) | cur];
+  prevL = cur;
+}
+void IRAM_ATTR isrR() {
+  uint8_t cur = (gpio_get_level((gpio_num_t)ENC_R_A) << 1) | gpio_get_level((gpio_num_t)ENC_R_B);
+  encR += QEM[(prevR << 2) | cur];
+  prevR = cur;
+}
+
+// ======================= MOTORS =======================
+void pwmInit() {
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcAttach(ENA, PWM_FREQ, PWM_RES);
+  ledcAttach(ENB, PWM_FREQ, PWM_RES);
+#else
+  ledcSetup(0, PWM_FREQ, PWM_RES);
+  ledcSetup(1, PWM_FREQ, PWM_RES);
+  ledcAttachPin(ENA, 0);
+  ledcAttachPin(ENB, 1);
+#endif
+}
+void pwmWrite(int motor, int duty) {
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcWrite(motor == 0 ? ENA : ENB, duty);
+#else
+  ledcWrite(motor, duty);
+#endif
+}
+// raw drive: pwm = -255..255
+void driveL(int pwm) {
+  pwm *= MOTOR_L_DIR;
+  digitalWrite(IN1, pwm > 0);
+  digitalWrite(IN2, pwm < 0);
+  pwmWrite(0, abs(pwm));
+}
+void driveR(int pwm) {
+  pwm *= MOTOR_R_DIR;
+  digitalWrite(IN3, pwm > 0);
+  digitalWrite(IN4, pwm < 0);
+  pwmWrite(1, abs(pwm));
+}
+int compensate(float u) {
+  u = constrain(u, -255.0f, 255.0f);
+  if (fabsf(u) < 1.0f) return 0;
+  float m = DEADBAND + (255.0f - DEADBAND) * fabsf(u) / 255.0f;
+  return (u > 0) ? (int)m : -(int)m;
+}
+void stopAll() { driveL(0); driveR(0); }
+
+// ======================= IMU =======================
+// One burst read from 0x14: gyro (0x14..0x19) ... gravity (0x2E..0x33)
+bool readIMU(float &tilt, float &rate) {
+  Wire.beginTransmission(BNO_ADDR);
+  Wire.write(0x14);
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom((uint8_t)BNO_ADDR, (uint8_t)32) != 32) return false;
+  uint8_t b[32];
+  for (int i = 0; i < 32; i++) b[i] = Wire.read();
+  for (int i = 0; i < 3; i++) {
+    gW[i] = (int16_t)(b[2 * i] | (b[2 * i + 1] << 8)) / 16.0f;        // deg/s
+    gG[i] = (int16_t)(b[26 + 2 * i] | (b[27 + 2 * i] << 8)) / 100.0f; // m/s^2
+  }
+  tilt = atan2f(-FWD_SIGN * gG[FWD_AXIS], UP_SIGN * gG[UP_AXIS]) * RAD_TO_DEG;
+  rate = RATE_SIGN * UP_SIGN * FWD_SIGN * ROT_SIGN * gW[LAT_AXIS];
+  gTilt = tilt; gRate = rate;
+  return true;
+}
+
+// ======================= STATE =======================
+void armRobot() {
+  integ = 0; vel = 0;
+  encL = 0; encR = 0; lastCL = 0; lastCR = 0;
+  armed = true;
+  Serial.println(">> ARMED");
+}
+void disarmRobot() {
+  if (armed) Serial.println(">> DISARMED");
+  armed = false; uprightSince = 0;
+  stopAll();
+}
+
+// ======================= SETTINGS =======================
+void saveGains() {
+  prefs.begin("balance", false);
+  prefs.putFloat("kp", Kp); prefs.putFloat("ki", Ki); prefs.putFloat("kd", Kd);
+  prefs.putFloat("kv", Kv); prefs.putFloat("kx", Kx); prefs.putFloat("kt", Kt);
+  prefs.putFloat("trim", trim);
+  prefs.end();
+}
+void loadGains() {
+  prefs.begin("balance", false);
+  Kp = prefs.getFloat("kp", Kp); Ki = prefs.getFloat("ki", Ki); Kd = prefs.getFloat("kd", Kd);
+  Kv = prefs.getFloat("kv", Kv); Kx = prefs.getFloat("kx", Kx); Kt = prefs.getFloat("kt", Kt);
+  trim = prefs.getFloat("trim", trim);
+  prefs.end();
+}
+void printGains() {
+  Serial.printf("kp=%.2f ki=%.2f kd=%.2f kv=%.2f kx=%.2f kt=%.2f trim=%.2f\n",
+                Kp, Ki, Kd, Kv, Kx, Kt, trim);
+}
+
+// Lift the robot off the ground first!
+void wheelCheck() {
+  disarmRobot();
+  int32_t l0 = ENC_L_DIR * encL, r0 = ENC_R_DIR * encR;
+  driveL(90); delay(800); driveL(0); delay(200);
+  int32_t l1 = ENC_L_DIR * encL;
+  driveR(90); delay(800); driveR(0); delay(200);
+  int32_t r1 = ENC_R_DIR * encR;
+  Serial.printf("CHECK: left %ld counts, right %ld counts (both should be clearly POSITIVE, wheels turning toward the FRONT)\n",
+                (long)(l1 - l0), (long)(r1 - r0));
+}
+
+void parseCmd(char *s) {
+  char name[8]; float v = 0;
+  int k = sscanf(s, "%7s %f", name, &v);
+  if (k < 1) return;
+  if (k == 2) {
+    if (!strcmp(name, "kp")) Kp = v;
+    else if (!strcmp(name, "ki")) Ki = v;
+    else if (!strcmp(name, "kd")) Kd = v;
+    else if (!strcmp(name, "kv")) Kv = v;
+    else if (!strcmp(name, "kx")) Kx = v;
+    else if (!strcmp(name, "kt")) Kt = v;
+    else if (!strcmp(name, "trim")) trim = v;
+    printGains();
+    return;
+  }
+  if (!strcmp(name, "zero")) { trim = angle; Serial.printf("trim=%.2f\n", trim); }
+  else if (!strcmp(name, "save")) { saveGains(); Serial.println("saved"); }
+  else if (!strcmp(name, "tele")) teleOn = !teleOn;
+  else if (!strcmp(name, "diag")) diagOn = !diagOn;
+  else if (!strcmp(name, "check")) wheelCheck();
+  else if (!strcmp(name, "p")) printGains();
+  else Serial.println("cmds: kp ki kd kv kx kt trim <val> | zero save tele diag check p");
+}
+void handleSerial() {
+  static char buf[32]; static uint8_t n = 0;
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c == '\n' || c == '\r') {
+      if (n) { buf[n] = 0; parseCmd(buf); n = 0; }
+    } else if (n < sizeof(buf) - 1) buf[n++] = c;
+  }
+}
+
+// ======================= SETUP =======================
+void setup() {
+  Serial.begin(115200);
+  delay(500);
+
+  pinMode(IN1, OUTPUT); pinMode(IN2, OUTPUT);
+  pinMode(IN3, OUTPUT); pinMode(IN4, OUTPUT);
+  pwmInit();
+  stopAll();
+
+  pinMode(ENC_L_A, INPUT_PULLUP); pinMode(ENC_L_B, INPUT_PULLUP);
+  pinMode(ENC_R_A, INPUT_PULLUP); pinMode(ENC_R_B, INPUT_PULLUP);
+  prevL = (digitalRead(ENC_L_A) << 1) | digitalRead(ENC_L_B);
+  prevR = (digitalRead(ENC_R_A) << 1) | digitalRead(ENC_R_B);
+  attachInterrupt(digitalPinToInterrupt(ENC_L_A), isrL, CHANGE);
+  attachInterrupt(digitalPinToInterrupt(ENC_L_B), isrL, CHANGE);
+  attachInterrupt(digitalPinToInterrupt(ENC_R_A), isrR, CHANGE);
+  attachInterrupt(digitalPinToInterrupt(ENC_R_B), isrR, CHANGE);
+
+  Wire.begin(21, 22);
+  Wire.setClock(400000);
+  delay(500);
+  if (!bno.begin(OPERATION_MODE_IMUPLUS)) {   // accel+gyro fusion, no magnetometer
+    Serial.println("BNO055 not found");
+    while (1) delay(1000);
+  }
+  delay(1000);
+
+  loadGains();
+  printGains();
+  Serial.println("Keep the robot still for ~2 s (gyro cal), then hold it at the balance point.");
+  lastUs = micros();
+}
+
+// ======================= LOOP =======================
+void loop() {
+  handleSerial();
+
+  uint32_t nowUs = micros();
+  if (nowUs - lastUs < LOOP_US) return;
+  float dt = (nowUs - lastUs) * 1e-6f;
+  lastUs = nowUs;
+  if (dt > 0.02f) dt = 0.02f;
+
+  // --- IMU ---
+  float tilt, rate;
+  static bool first = true;
+  if (!readIMU(tilt, rate)) {
+    disarmRobot();
+    return;
+  }
+  if (first) { angle = tilt; first = false; }
+  angle = ALPHA * (angle + rate * dt) + (1.0f - ALPHA) * tilt;
+
+  // --- Encoders ---
+  int32_t cL = ENC_L_DIR * encL;
+  int32_t cR = ENC_R_DIR * encR;
+  float dRev = 0.5f * ((cL - lastCL) + (cR - lastCR)) / COUNTS_PER_REV;
+  lastCL = cL; lastCR = cR;
+  vel += 0.1f * ((dRev / dt) - vel);                       // rev/s, filtered
+  float pos = 0.5f * (cL + cR) / COUNTS_PER_REV;           // revs since armed
+  float diff = (cL - cR) / COUNTS_PER_REV;                 // L-R, revs
+
+  float err = angle - trim;                                // + = leaning forward
+
+  if (!armed) {
+    stopAll();
+    if (fabsf(err) < ARM_ANGLE && fabsf(rate) < ARM_RATE) {
+      if (!uprightSince) uprightSince = millis();
+      else if (millis() - uprightSince > 800) armRobot();
+    } else uprightSince = 0;
+    lastU = 0; lastTarget = 0;
+  } else if (fabsf(err) > FALL_ANGLE) {
+    disarmRobot();
+  } else {
+    // outer loop: wheel speed/position -> lean setpoint
+    float target = -(Kv * vel + Kx * pos);
+    target = constrain(target, -MAX_TARGET, MAX_TARGET);
+
+    // inner loop: angle PID (D term from gyro)
+    float e = err - target;
+    integ = constrain(integ + e * dt, -INT_LIM, INT_LIM);
+    float u = Kp * e + Ki * integ + Kd * rate;
+
+    // heading hold
+    float steer = constrain(Kt * diff, -60.0f, 60.0f);
+
+    driveL(compensate(u - steer));
+    driveR(compensate(u + steer));
+    lastU = u; lastTarget = target;
+  }
+
+  // --- Telemetry ---
+  uint32_t ms = millis();
+  if (ms - lastTele >= 100) {
+    lastTele = ms;
+    if (diagOn) {
+      Serial.printf("g[%.2f %.2f %.2f] w[%.1f %.1f %.1f] tilt=%.2f rate=%.1f\n",
+                    gG[0], gG[1], gG[2], gW[0], gW[1], gW[2], gTilt, gRate);
+    } else if (teleOn) {
+      Serial.printf("%s ang=%.2f tgt=%.2f u=%.0f vel=%.2f pos=%.2f\n",
+                    armed ? "ON " : "off", err, lastTarget, lastU, vel, pos);
+    }
+  }
+}

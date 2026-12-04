@@ -1,0 +1,125 @@
+#include <Arduino.h>
+#include "driver/gpio.h"
+
+// ---- pins (schematic) ----
+#define ENA 19
+#define IN1 5
+#define IN2 17
+#define IN3 16
+#define IN4 4
+#define ENB 2
+#define ENC_L_A 25
+#define ENC_L_B 26
+#define ENC_R_A 32
+#define ENC_R_B 33
+
+// ---- config ----
+#define MOTOR_L_DIR 1
+#define MOTOR_R_DIR 1
+#define ENC_L_DIR   1
+#define ENC_R_DIR   1
+#define COUNTS_PER_REV 937.2f    // 11 x 4 x 21.3
+#define WHEEL_RADIUS_M 0.0325f   // <-- SET THIS: your wheel radius in meters
+#define PWM_FREQ 5000
+#define PWM_RES  8
+#define FULL     255
+#define RUN_MS    1000
+#define PAUSE_MS  2500
+#define SAMPLE_MS 20
+
+// ---- encoders ----
+volatile int32_t encL = 0, encR = 0;
+volatile uint8_t prevL = 0, prevR = 0;
+static const DRAM_ATTR int8_t QEM[16] = {0, 1, -1, 0, -1, 0, 0, 1, 1, 0, 0, -1, 0, -1, 1, 0};
+
+void IRAM_ATTR isrL() {
+  uint8_t c = (gpio_get_level((gpio_num_t)ENC_L_A) << 1) | gpio_get_level((gpio_num_t)ENC_L_B);
+  encL += QEM[(prevL << 2) | c]; prevL = c;
+}
+void IRAM_ATTR isrR() {
+  uint8_t c = (gpio_get_level((gpio_num_t)ENC_R_A) << 1) | gpio_get_level((gpio_num_t)ENC_R_B);
+  encR += QEM[(prevR << 2) | c]; prevR = c;
+}
+
+// ---- motors ----
+void pwmInit() {
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcAttach(ENA, PWM_FREQ, PWM_RES);
+  ledcAttach(ENB, PWM_FREQ, PWM_RES);
+#else
+  ledcSetup(0, PWM_FREQ, PWM_RES); ledcSetup(1, PWM_FREQ, PWM_RES);
+  ledcAttachPin(ENA, 0); ledcAttachPin(ENB, 1);
+#endif
+}
+void pwmWrite(int m, int d) {
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcWrite(m == 0 ? ENA : ENB, d);
+#else
+  ledcWrite(m, d);
+#endif
+}
+void driveL(int p) { p *= MOTOR_L_DIR; digitalWrite(IN1, p > 0); digitalWrite(IN2, p < 0); pwmWrite(0, abs(p)); }
+void driveR(int p) { p *= MOTOR_R_DIR; digitalWrite(IN3, p > 0); digitalWrite(IN4, p < 0); pwmWrite(1, abs(p)); }
+void stopAll() { driveL(0); driveR(0); }
+
+float avgCounts() { return 0.5f * (ENC_L_DIR * (int32_t)encL + ENC_R_DIR * (int32_t)encR); }
+
+// ---- one full-speed run ----
+void runTest(int dir, const char *name) {
+  const int N = RUN_MS / SAMPLE_MS;
+  const int W = 100 / SAMPLE_MS;            // 100 ms window for acceleration
+  static float v[RUN_MS / SAMPLE_MS + 1];   // wheel speed, rev/s
+
+  Serial.printf("\n=== %s at PWM %d ===\n", name, FULL);
+  float prev = avgCounts();
+  driveL(FULL * dir); driveR(FULL * dir);
+  uint32_t t = millis();
+  for (int i = 0; i < N; i++) {
+    t += SAMPLE_MS;
+    while (millis() < t) {}
+    float c = avgCounts();
+    v[i] = fabsf((c - prev) / COUNTS_PER_REV / (SAMPLE_MS / 1000.0f));
+    prev = c;
+  }
+  stopAll();
+
+  float vmax = 0, amax = 0;
+  const float k = 2.0f * PI * WHEEL_RADIUS_M;   // rev -> meters
+  for (int i = 0; i < N; i++) {
+    Serial.printf("%d,%.2f\n", (i + 1) * SAMPLE_MS, v[i]);   // t_ms, rev/s
+    if (v[i] > vmax) vmax = v[i];
+    if (i >= W) {
+      float a = (v[i] - v[i - W]) / (W * SAMPLE_MS / 1000.0f) * k;
+      if (a > amax) amax = a;
+    }
+  }
+  Serial.printf("top speed: %.2f rev/s (%.0f rpm, %.2f m/s)\n", vmax, vmax * 60.0f, vmax * k);
+  Serial.printf("peak accel: %.2f m/s^2  ->  max recoverable tilt ~ %.1f deg\n",
+                amax, atanf(amax / 9.81f) * RAD_TO_DEG);
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(IN1, OUTPUT); pinMode(IN2, OUTPUT);
+  pinMode(IN3, OUTPUT); pinMode(IN4, OUTPUT);
+  pwmInit(); stopAll();
+
+  pinMode(ENC_L_A, INPUT_PULLUP); pinMode(ENC_L_B, INPUT_PULLUP);
+  pinMode(ENC_R_A, INPUT_PULLUP); pinMode(ENC_R_B, INPUT_PULLUP);
+  prevL = (digitalRead(ENC_L_A) << 1) | digitalRead(ENC_L_B);
+  prevR = (digitalRead(ENC_R_A) << 1) | digitalRead(ENC_R_B);
+  attachInterrupt(digitalPinToInterrupt(ENC_L_A), isrL, CHANGE);
+  attachInterrupt(digitalPinToInterrupt(ENC_L_B), isrL, CHANGE);
+  attachInterrupt(digitalPinToInterrupt(ENC_R_A), isrR, CHANGE);
+  attachInterrupt(digitalPinToInterrupt(ENC_R_B), isrR, CHANGE);
+
+  Serial.println("Full-speed test starts in 5 s...");
+  delay(5000);
+}
+
+void loop() {
+  runTest(+1, "FORWARD");
+  delay(PAUSE_MS);
+  runTest(-1, "BACKWARD");
+  delay(PAUSE_MS);
+}

@@ -1,0 +1,202 @@
+#include "I2Cdev.h"
+#include "MPU6050_6Axis_MotionApps20.h"
+#include "Wire.h"
+#include <PID_v1.h>
+#include <math.h>
+
+typedef uint8_t uint8;
+typedef uint32_t uint32;
+
+#define SDA_PIN 21
+#define SCL_PIN 22
+
+#define ENA 2
+#define IN1 4
+#define IN2 16
+#define IN3 17
+#define IN4 5
+#define ENB 19
+
+#define ENC_L_A 25
+#define ENC_L_B 26
+#define ENC_R_A 32
+#define ENC_R_B 33
+
+#define XA_OFFSET -2394
+#define YA_OFFSET -343
+#define ZA_OFFSET 2842
+#define XG_OFFSET -48
+#define YG_OFFSET 11
+#define ZG_OFFSET -36
+
+double BALANCE_SETPOINT = 0;
+
+#define FALL_LIMIT_DEG 35
+
+// PID Tuning
+double Kp = 10;
+double Ki = 0.0;
+double Kd = 0.0;
+
+constexpr uint32  pwmFrequency   = 1000;
+constexpr uint8   pwmResolution   = 8;
+constexpr uint8   pwmTestSpeed    = 50;
+constexpr int     pwmMinMotor = 70;
+constexpr uint8   pwmLeftChannel  = 0;
+constexpr uint8   pwmRightChannel = 1;
+
+const bool runCalibrationMode = false;
+
+MPU6050 mpu;
+bool dmpReady = false;
+uint8_t devStatus;
+uint16_t packetSize;
+uint16_t fifoCount;
+uint8_t fifoBuffer[64];
+Quaternion q;
+VectorFloat gravity;
+float ypr[3];
+double pitchInput, pidOutput;
+PID balancePID(&pitchInput, &pidOutput, &BALANCE_SETPOINT, Kp, Ki, Kd, DIRECT);
+
+void initSensor();
+void initPins();
+void setMotors(bool forward, uint8 pwm);
+void stopMotors();
+void runCalibration();
+void setupDMP();
+void reportDMP();
+void initPID();
+void setupSensorParams();
+
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+  Serial.println("Starting MPU6050 setup...");
+
+  initPins();
+  stopMotors();
+  initSensor();
+
+  if (runCalibrationMode){
+    runCalibration();
+    return;
+  }
+
+  setupSensorParams();
+  if (devStatus == 0)
+    setupDMP();
+  else
+    reportDMP();
+
+}
+void loop() {
+  if (!dmpReady) return;
+
+  fifoCount = mpu.getFIFOCount();
+  if (fifoCount >= 1024) {
+    mpu.resetFIFO();
+    Serial.println("DMP FIFO overflow");
+    return;
+  }
+  if (fifoCount < packetSize) return;
+
+  // Drain queued packets, then report the newest orientation.
+  while (fifoCount >= packetSize) {
+    mpu.getFIFOBytes(fifoBuffer, packetSize);
+    fifoCount -= packetSize;
+  }
+
+  mpu.dmpGetQuaternion(&q, fifoBuffer);
+  mpu.dmpGetGravity(&gravity, &q);
+  mpu.dmpGetYawPitchRoll(ypr, &q, &gravity);
+
+  float yaw = ypr[0] * 180.0f / M_PI;
+  float pitch = ypr[1] * 180.0f / M_PI;
+  float roll = ypr[2] * 180.0f / M_PI;
+
+  Serial.print("Roll: ");
+  Serial.print(roll, 2);
+  Serial.print("  Pitch: ");
+  Serial.print(pitch, 2);
+  Serial.print("  Yaw: ");
+  Serial.println(yaw, 2);
+  delay(100);
+}
+void initSensor(){
+  Wire.begin(SDA_PIN, SCL_PIN);
+  Wire.setClock(400000);
+  mpu.initialize();
+
+  Serial.println("Checking MPU6050 connection...");
+  if (!mpu.testConnection()) {
+    Serial.println("MPU6050 connection failed. Check wiring/address.");
+    while (1) delay(1000);
+  }
+
+  Serial.println("Initializing MPU6050 DMP...");
+  devStatus = mpu.dmpInitialize();
+}
+void initPins() {
+  pinMode(IN1, OUTPUT);
+  pinMode(IN2, OUTPUT);
+  pinMode(IN3, OUTPUT);
+  pinMode(IN4, OUTPUT);
+  ledcSetup(pwmLeftChannel, pwmFrequency, pwmResolution);
+  ledcSetup(pwmRightChannel, pwmFrequency, pwmResolution);
+  ledcAttachPin(ENA, pwmLeftChannel);
+  ledcAttachPin(ENB, pwmRightChannel);
+}
+void setMotors(bool forward, uint8 pwm){
+  digitalWrite(IN1, forward ? HIGH : LOW);
+  digitalWrite(IN2, forward ? LOW : HIGH);
+  digitalWrite(IN3, forward ? HIGH : LOW);
+  digitalWrite(IN4, forward ? LOW : HIGH);
+  ledcWrite(pwmLeftChannel, pwm);
+  ledcWrite(pwmRightChannel, pwm);
+}
+void stopMotors() {
+  ledcWrite(pwmLeftChannel, 0);
+  ledcWrite(pwmRightChannel, 0);
+  digitalWrite(IN1, LOW);
+  digitalWrite(IN2, LOW);
+  digitalWrite(IN3, LOW);
+  digitalWrite(IN4, LOW);
+}
+
+void runCalibration(){
+  Serial.println("Running IMU calibration. Keep the robot flat and still.");
+    mpu.CalibrateAccel(6);
+    mpu.CalibrateGyro(6);
+    Serial.println("Calibration done. Copy these offsets into the #define block:");
+    mpu.PrintActiveOffsets();
+    Serial.println("Copy the offsets into this file, set runCalibrationMode to false, and upload again.");
+    while (1) {} // halt, no motor operation during calibration mode
+}
+
+void setupSensorParams(){
+  mpu.setXAccelOffset(XA_OFFSET);
+  mpu.setYAccelOffset(YA_OFFSET);
+  mpu.setZAccelOffset(ZA_OFFSET);
+  mpu.setXGyroOffset(XG_OFFSET);
+  mpu.setYGyroOffset(YG_OFFSET);
+  mpu.setZGyroOffset(ZG_OFFSET);
+}
+
+void setupDMP(){
+  mpu.setDMPEnabled(true);
+  dmpReady = true;
+  packetSize = mpu.dmpGetFIFOPacketSize();
+}
+
+void reportDMP(){
+  Serial.print("DMP initialization failed, code: ");
+  Serial.println(devStatus);
+  while (1) {}
+}
+
+void initPID(){
+  balancePID.SetMode(AUTOMATIC);
+  balancePID.SetOutputLimits(-255, 255);
+  balancePID.SetSampleTime(10);
+}
